@@ -10,6 +10,7 @@ def decode_buttons(mask):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("switch_ip", help="IP shown on the Switch screen")
     ap.add_argument("--port", type=int, default=9000)
     ap.add_argument("--csv", help="log IMU samples to this CSV file")
     ap.add_argument("--every", type=int, default=10, help="print every Nth packet")
@@ -17,6 +18,7 @@ def main():
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("0.0.0.0", args.port))
+    sock.settimeout(0.5)
     print(f"Listening on UDP {args.port} ...")
 
     writer = None
@@ -26,8 +28,15 @@ def main():
         writer.writerow(["t_ms","pad","sensor","n","dt","ax","ay","az","gx","gy","gz","angx","angy","angz"])
 
     count, t0 = 0, time.time()
+    last_hello = 0.0
     while True:
-        data, _ = sock.recvfrom(2048)
+        if time.time() - last_hello >= 1.0:
+            sock.sendto(b"PADSTREAM-HELLO", (args.switch_ip, args.port))
+            last_hello = time.time()
+        try:
+            data, _ = sock.recvfrom(2048)
+        except socket.timeout:
+            continue
         try:
             p = json.loads(data)
         except json.JSONDecodeError:

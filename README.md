@@ -10,8 +10,8 @@ accelerometer, gyroscope and orientation angle — to a PC as JSON over UDP. A P
 ```
 Makefile                 devkitPro / libnx build
 source/main.c            Switch app
-pc/receiver.py           PC receiver (stdlib only)
-config/target.txt.example
+pc/app.py                PC GUI viewer: sticks, buttons, IMU graphs, CSV recording (Tkinter)
+pc/receiver.py           PC console receiver (stdlib only)
 .github/workflows/       CI build -> downloadable padstream.nro
 ```
 
@@ -23,10 +23,14 @@ make
 Or push to GitHub and grab `padstream.nro` from the Actions artifacts.
 
 ## Use
-1. Copy `padstream.nro` to `sdmc:/switch/`.
-2. Create `sdmc:/config/padstream/target.txt` containing your PC's LAN IP (see `config/target.txt.example`).
-3. On the PC: `python pc/receiver.py` (options: `--port`, `--every N`, `--csv file.csv`). Allow UDP 9000 in your firewall.
-4. Launch padstream from the Homebrew Menu. Press **+** to quit.
+1. Copy `padstream.nro` to `sdmc:/switch/` and launch it from the Homebrew Menu. The screen shows the Switch's IP.
+2. On the PC run `python pc/app.py` (GUI), type the Switch IP and click **Connect**
+   (or `python pc/receiver.py <switch-ip>` for a console view; options: `--every N`, `--csv file.csv`).
+   The IP is remembered for next time. Allow the Windows firewall prompt if it appears.
+3. Press **+** on the Switch to quit.
+
+How it works: the PC sends a small hello packet to the Switch (UDP 9000) every second; the Switch streams
+controller data back to whoever said hello, and stops 5 s after the last hello. No config files are needed.
 
 ## Packet format (one UDP datagram per controller per frame, ~60 Hz)
 ```json

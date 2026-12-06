@@ -1,16 +1,20 @@
 // padstream: streams all controller data (buttons, sticks, accel, gyro, angle)
-// from the Switch to a PC as JSON over UDP. Press + to quit.
+// to a PC as JSON over UDP. The PC app connects to the Switch (sends a hello
+// packet to port 9000); the Switch then streams back to whoever said hello.
+// No config file needed. Press + to quit.
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <switch.h>
 
-#define PORT      9000
-#define NUM_PADS  4
-#define CONFIG    "sdmc:/config/padstream/target.txt"
+#define PORT          9000
+#define NUM_PADS      4
+#define HELLO         "PADSTREAM-HELLO"
+#define HELLO_TIMEOUT 5000000000ULL  // stop streaming 5 s after the last hello (ns)
 
 enum { H_FULL, H_DUAL_L, H_DUAL_R, H_LEFT, H_RIGHT, H_HANDHELD, H_COUNT };
 
@@ -56,34 +60,59 @@ static int append_imu(char *buf, size_t cap, int sensor_id, HidSixAxisSensorHand
         st.angle.x, st.angle.y, st.angle.z);
 }
 
+static void get_own_ip(char *out, size_t cap) {
+    struct in_addr a;
+    a.s_addr = gethostid();
+    snprintf(out, cap, "%s", inet_ntoa(a));
+}
+
 int main(void) {
     consoleInit(NULL);
     padConfigureInput(NUM_PADS, HidNpadStyleSet_NpadStandard);
 
-    char ip[64] = "192.168.1.100";
-    FILE *f = fopen(CONFIG, "r");
-    if (f) { char tmp[64]; if (fscanf(f, "%63s", tmp) == 1) strcpy(ip, tmp); fclose(f); }
-
     socketInitializeDefault();
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in dst = {0};
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(PORT);
-    inet_aton(ip, &dst.sin_addr);
+    struct sockaddr_in me = {0};
+    me.sin_family = AF_INET;
+    me.sin_port = htons(PORT);
+    me.sin_addr.s_addr = htonl(INADDR_ANY);
+    bind(sock, (struct sockaddr *)&me, sizeof(me));
+    fcntl(sock, F_SETFL, fcntl(sock, F_GETFL, 0) | O_NONBLOCK);
 
     for (int i = 0; i < NUM_PADS; i++) init_slot(&slots[i], IDS[i]);
 
-    printf("padstream -> %s:%d\n(config: %s)\nPress + to quit.\n\n", ip, PORT, CONFIG);
-
+    struct sockaddr_in dst = {0};
+    bool have_dst = false;
+    u64 last_hello = 0;
     unsigned long long sent = 0;
+    unsigned frame = 0;
+    char my_ip[32];
+    get_own_ip(my_ip, sizeof(my_ip));
     char buf[1400];
     bool quit = false;
 
     while (appletMainLoop() && !quit) {
+        u64 now = armTicksToNs(armGetSystemTick());
+
+        // Listen for hello packets from the PC app.
+        for (;;) {
+            char rbuf[64];
+            struct sockaddr_in from;
+            socklen_t fl = sizeof(from);
+            ssize_t r = recvfrom(sock, rbuf, sizeof(rbuf) - 1, 0, (struct sockaddr *)&from, &fl);
+            if (r <= 0) break;
+            rbuf[r] = 0;
+            if (strncmp(rbuf, HELLO, strlen(HELLO)) == 0) {
+                dst = from; have_dst = true; last_hello = now;
+            }
+        }
+        bool streaming = have_dst && (now - last_hello) < HELLO_TIMEOUT;
+
         for (int i = 0; i < NUM_PADS; i++) {
             Slot *s = &slots[i];
             padUpdate(&s->pad);
             if (padGetButtonsDown(&s->pad) & HidNpadButton_Plus) quit = true;
+            if (!streaming) continue;
 
             u32 style = padGetStyleSet(&s->pad);
             if (!style || !padIsConnected(&s->pad)) continue;
@@ -101,7 +130,7 @@ int main(void) {
             int n = snprintf(buf, sizeof(buf),
                 "{\"t\":%llu,\"pad\":%d,\"style\":%u,\"buttons\":%llu,"
                 "\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d,\"imu\":[",
-                (unsigned long long)(armTicksToNs(armGetSystemTick()) / 1000000ULL),
+                (unsigned long long)(now / 1000000ULL),
                 i, (unsigned)style, (unsigned long long)padGetButtons(&s->pad),
                 (int)l.x, (int)l.y, (int)r.x, (int)r.y);
 
@@ -117,7 +146,13 @@ int main(void) {
             sent++;
         }
 
-        printf("\x1b[8;1HPackets sent: %llu   ", sent);
+        if ((frame++ % 300) == 0) get_own_ip(my_ip, sizeof(my_ip));
+        printf("\x1b[1;1HpadStream\x1b[K\n\n");
+        printf("Switch IP: %s   (enter this in the PC app)\x1b[K\n", my_ip);
+        printf("UDP port:  %d\x1b[K\n\n", PORT);
+        if (streaming) printf("Status: streaming to %s   (%llu packets)\x1b[K\n", inet_ntoa(dst.sin_addr), sent);
+        else           printf("Status: waiting for the PC app to connect...\x1b[K\n");
+        printf("\nPress + to quit.\x1b[K\n");
         consoleUpdate(NULL);
     }
 
