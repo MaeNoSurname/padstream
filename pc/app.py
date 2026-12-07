@@ -3,6 +3,7 @@
 import csv, json, os, socket, threading, time, tkinter as tk
 from collections import deque
 from tkinter import ttk, filedialog, messagebox
+from sim3d import Fusion, Scene3D, Simulator
 
 PORT = 9000
 HELLO = b"PADSTREAM-HELLO"
@@ -23,6 +24,7 @@ class Receiver(threading.Thread):
         self.lock = threading.Lock()
         self.latest = {}                      # pad -> (packet, rx_time)
         self.hist = {}                        # pad -> deque of (acc, gyr)
+        self.fusion = {}                      # pad -> Fusion (orientation + vibration)
         self.count = 0
         self.src = None
         self.rec = None                       # (writer, filehandle)
@@ -49,18 +51,25 @@ class Receiver(threading.Thread):
                 pad = p["pad"]
             except (ValueError, KeyError):
                 continue
-            now = time.time()
-            with self.lock:
-                self.latest[pad] = (p, now)
-                self.count += 1
-                self.src = addr[0]
-                if p["imu"]:
-                    h = self.hist.setdefault(pad, deque(maxlen=200))
-                    h.append((p["imu"][0]["acc"], p["imu"][0]["gyr"]))
-                if self.rec:
-                    for s in p["imu"]:
-                        self.rec[0].writerow([p["t"], pad, p["buttons"], p["lx"], p["ly"], p["rx"], p["ry"],
-                                              s["s"], s["n"], s["dt"], *s["acc"], *s["gyr"], *s["ang"]])
+            self.ingest(p, addr[0])
+
+    def ingest(self, p, src):
+        pad = p["pad"]
+        now = time.time()
+        with self.lock:
+            self.latest[pad] = (p, now)
+            self.count += 1
+            self.src = src
+            if p["imu"]:
+                s0 = p["imu"][0]
+                h = self.hist.setdefault(pad, deque(maxlen=200))
+                h.append((s0["acc"], s0["gyr"]))
+                fu = self.fusion.setdefault(pad, Fusion())
+                fu.update(s0["acc"], s0["gyr"], s0.get("dt", 16666667) / 1e9)
+            if self.rec:
+                for s in p["imu"]:
+                    self.rec[0].writerow([p["t"], pad, p["buttons"], p["lx"], p["ly"], p["rx"], p["ry"],
+                                          s["s"], s["n"], s["dt"], *s["acc"], *s["gyr"], *s["ang"]])
 
     def start_rec(self, path):
         fh = open(path, "w", newline="")
@@ -87,7 +96,7 @@ class App(tk.Tk):
         super().__init__()
         self.rx = rx
         self.title("padstream")
-        self.geometry("760x640")
+        self.geometry("900x780")
         self.last_count, self.last_t, self.rate = 0, time.time(), 0.0
 
         top = ttk.Frame(self, padding=8); top.pack(fill="x")
@@ -100,13 +109,25 @@ class App(tk.Tk):
         self.conn_btn.pack(side="left")
         self.rec_btn = ttk.Button(top, text="● Record CSV", command=self.toggle_rec)
         self.rec_btn.pack(side="right")
+        self.sim = None
+        self.sim_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="Simulate", variable=self.sim_var, command=self.toggle_sim).pack(side="right", padx=8)
         self.pad_var = tk.StringVar(value="Pad 1")
         ttk.Combobox(top, textvariable=self.pad_var, width=7, state="readonly",
                      values=[f"Pad {i+1}" for i in range(4)]).pack(side="right", padx=8)
 
         self.status = ttk.Label(self, text="Waiting for data...", padding=(8, 0)); self.status.pack(anchor="w")
 
-        mid = ttk.Frame(self, padding=8); mid.pack(fill="x")
+        nb = ttk.Notebook(self); nb.pack(fill="both", expand=True)
+        dash = ttk.Frame(nb); nb.add(dash, text="Dashboard")
+        tab3d = ttk.Frame(nb); nb.add(tab3d, text="3D view")
+        bar = ttk.Frame(tab3d, padding=(8, 6)); bar.pack(fill="x")
+        ttk.Button(bar, text="Reset orientation", command=self.reset_orientation).pack(side="left")
+        self.shake_btn = ttk.Button(bar, text="Shake! (simulation)", command=self.shake_sim, state="disabled")
+        self.shake_btn.pack(side="left", padx=8)
+        self.scene = Scene3D(tab3d); self.scene.pack(fill="both", expand=True)
+
+        mid = ttk.Frame(dash, padding=8); mid.pack(fill="x")
         self.sticks = []
         for name in ("Left stick", "Right stick"):
             f = ttk.LabelFrame(mid, text=name); f.pack(side="left", padx=6)
@@ -123,11 +144,11 @@ class App(tk.Tk):
             self.btn_labels.append((l, bit))
 
         self.imu_text = tk.StringVar()
-        ttk.Label(self, textvariable=self.imu_text, font=("Consolas", 10), padding=8, justify="left").pack(anchor="w")
+        ttk.Label(dash, textvariable=self.imu_text, font=("Consolas", 10), padding=8, justify="left").pack(anchor="w")
 
         self.graphs = []
         for title in ("Accelerometer (G)", "Gyroscope (rev/s, 1.0 = 360°/s)"):
-            f = ttk.LabelFrame(self, text=title); f.pack(fill="both", expand=True, padx=8, pady=4)
+            f = ttk.LabelFrame(dash, text=title); f.pack(fill="both", expand=True, padx=8, pady=4)
             c = tk.Canvas(f, height=110, bg="white", highlightthickness=0); c.pack(fill="both", expand=True)
             self.graphs.append(c)
 
@@ -164,6 +185,31 @@ class App(tk.Tk):
         self.rx.target = ip
         self.conn_btn.config(text="Disconnect"); self.ip_entry.config(state="disabled")
 
+    def toggle_sim(self):
+        if self.sim_var.get():
+            with self.rx.lock:
+                self.rx.latest.clear(); self.rx.hist.clear(); self.rx.fusion.clear()
+            self.pad_var.set("Pad 1")
+            self.sim = Simulator(self.rx.ingest, hz=60)
+            self.rx.src = "simulator"
+            self.sim.start()
+            self.shake_btn.config(state="normal")
+        else:
+            if self.sim:
+                self.sim.stop(); self.sim = None
+            self.shake_btn.config(state="disabled")
+
+    def shake_sim(self):
+        if self.sim:
+            self.sim.shake()
+
+    def reset_orientation(self):
+        pad = int(self.pad_var.get().split()[1]) - 1
+        with self.rx.lock:
+            fu = self.rx.fusion.get(pad)
+            if fu:
+                fu.reset()
+
     def toggle_rec(self):
         if self.rx.rec:
             self.rx.stop_rec(); self.rec_btn.config(text="● Record CSV")
@@ -198,6 +244,8 @@ class App(tk.Tk):
             entry = self.rx.latest.get(pad)
             hist = list(self.rx.hist.get(pad, []))
             count, src = self.rx.count, self.rx.src
+            fu = self.rx.fusion.get(pad)
+            snap = fu.snapshot() if fu else None
         if now - self.last_t >= 1:
             self.rate = (count - self.last_count) / (now - self.last_t)
             self.last_count, self.last_t = count, now
@@ -206,12 +254,13 @@ class App(tk.Tk):
             if self.rx.target:
                 self.status.config(text=f"Connecting to {self.rx.target} ... open padstream on the Switch (and move a controller)")
             else:
-                self.status.config(text="Enter the Switch IP and click Connect")
+                self.status.config(text="Enter the Switch IP and click Connect (or tick Simulate)")
+            self.scene.render(None, None, 0)
         else:
             p, t = entry
             age = now - t
             style = ", ".join(n for b, n in STYLES if p["style"] & (1 << b)) or "?"
-            self.status.config(text=f"{style}  |  from {src}  |  {self.rate:.0f} pkt/s total  |  "
+            self.status.config(text=f"{'SIMULATION  |  ' if self.sim else ''}{style}  |  from {src}  |  {self.rate:.0f} pkt/s total  |  "
                                     f"{'LIVE' if age < 1 else f'no data for {age:.0f}s'}")
             for (c, dot), (x, y) in zip(self.sticks, ((p["lx"], p["ly"]), (p["rx"], p["ry"]))):
                 cx, cy = 65 + x / 32767 * 55, 65 - y / 32767 * 55
@@ -226,9 +275,13 @@ class App(tk.Tk):
             self.imu_text.set("\n".join(lines) or "no IMU data")
             self.draw_graph(self.graphs[0], [[a[i] for a, _ in hist] for i in range(3)], fixed=3.0)
             self.draw_graph(self.graphs[1], [[g[i] for _, g in hist] for i in range(3)])
+            self.scene.render(snap, (p["lx"] / 32767, p["ly"] / 32767, p["rx"] / 32767, p["ry"] / 32767, p["buttons"]),
+                              p["style"])
         self.after(33, self.refresh)
 
     def close(self):
+        if self.sim:
+            self.sim.stop()
         self.rx.stop(); self.destroy()
 
 

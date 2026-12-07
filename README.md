@@ -10,7 +10,8 @@ accelerometer, gyroscope and orientation angle — to a PC as JSON over UDP. A P
 ```
 Makefile                 devkitPro / libnx build
 source/main.c            Switch app
-pc/app.py                PC GUI viewer: sticks, buttons, IMU graphs, CSV recording (Tkinter)
+pc/app.py                PC GUI viewer: sticks, buttons, IMU graphs, 3D view, simulator, CSV recording (Tkinter)
+pc/sim3d.py              3D renderer, orientation/vibration fusion, controller simulator (stdlib only)
 pc/receiver.py           PC console receiver (stdlib only)
 .github/workflows/       CI build -> downloadable padstream.nro
 ```
@@ -28,6 +29,26 @@ Or push to GitHub and grab `padstream.nro` from the Actions artifacts.
    (or `python pc/receiver.py <switch-ip>` for a console view; options: `--every N`, `--csv file.csv`).
    The IP is remembered for next time. Allow the Windows firewall prompt if it appears.
 3. Press **+** on the Switch to quit.
+
+### Real 3D viewer (WebGL)
+`python pc/web3d.py <switch-ip>` then open http://localhost:8000 and click **Live from Switch**. It is a true three.js scene
+(lit, shadowed Switch model, orbit camera, spring-mass shake simulation, 3D vibration trail). Needs internet once per
+load for three.js from a CDN. **Simulation** mode needs no Switch.
+- **Calibrate: flat, screen up**: lay the controller flat with the screen up and click. This fixes "up" whatever axis
+  convention your device reports. **Swap left/right** turns the model 180° if sideways is reversed. Both are remembered.
+
+### Lightweight Tk 3D tab (older)
+(the canvas-based preview inside `pc/app.py`; it has no calibration)
+The **3D view** tab (in `pc/app.py`) shows two things, both drag-to-orbit / wheel-to-zoom / double-click-to-reset:
+- **Orientation + shake**: a 3D controller driven by the IMU (gyro integrated and corrected by gravity, Mahony filter).
+  Sticks and A/B/X/Y light up live. The model physically jitters with vibration; an orange arrow shows the vibration
+  vector and a blue arrow shows gravity.
+- **Vibration cube**: the high-pass-filtered accelerometer (gravity and slow motion removed) plotted as a fading 3D
+  trail in a ±2 G cube, with a live magnitude/peak bar.
+
+Tick **Simulate** to drive everything with a built-in virtual controller (no Switch needed). It tumbles slowly and
+shakes in bursts; **Shake!** triggers one on demand. **Reset orientation** re-zeros the model (yaw has no magnetometer
+reference, so it slowly drifts; tilt does not).
 
 How it works: the PC sends a small hello packet to the Switch (UDP 9000) every second; the Switch streams
 controller data back to whoever said hello, and stops 5 s after the last hello. No config files are needed.

@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>padstream 3D</title>
+<style>
+:root{color-scheme:light dark;--bg:#e8ecf1;--panel:#fffffff0;--ink:#1b2230;--mute:#667085;--line:#cfd6e0;--amb:#d9730d}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0e1116;--panel:#171c24ee;--ink:#e6e9ee;--mute:#8b95a5;--line:#2a3240;--amb:#ffb454}}
+:root[data-theme=dark]{--bg:#0e1116;--panel:#171c24ee;--ink:#e6e9ee;--mute:#8b95a5;--line:#2a3240;--amb:#ffb454}
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 "Segoe UI",system-ui,sans-serif;overflow:hidden}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block}
+#hud{position:fixed;left:12px;top:calc(12px + env(safe-area-inset-top,0px));max-width:min(340px,calc(100% - 24px));background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px}
+.row{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+button{font:inherit;color:var(--ink);background:transparent;border:1px solid var(--line);border-radius:6px;padding:5px 10px;cursor:pointer}
+button:hover{border-color:var(--mute)}button:focus-visible{outline:2px solid var(--amb);outline-offset:1px}
+button.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#st{color:var(--mute);font-size:12px;margin:2px 0 8px}
+#bar{height:8px;border-radius:4px;background:var(--line);position:relative;overflow:hidden}
+#bar i{position:absolute;left:0;top:0;bottom:0;background:var(--amb);width:0}
+#num{font:12px Consolas,monospace;color:var(--mute);margin-top:4px}
+#help{position:fixed;right:12px;bottom:calc(10px + env(safe-area-inset-bottom,0px));color:var(--mute);font-size:12px}
+</style></head><body>
+<canvas id="c"></canvas>
+<div id="hud">
+ <div class="row"><button id="bSim" class="on">Simulation</button><button id="bLive">Live from Switch</button></div>
+ <div class="row"><button id="bCal" title="Lay the controller flat, screen up, then click">Calibrate: flat, screen up</button>
+  <button id="bFlip" title="Use if left and right are swapped">Swap left/right</button>
+  <button id="bShake">Shake</button><button id="bReset">Reset yaw</button></div>
+ <div id="st">Simulation running.</div>
+ <div id="bar"><i id="fill"></i></div><div id="num"></div>
+</div>
+<div id="help">drag: orbit · wheel: zoom · right-drag: pan</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+const TAU=Math.PI*2, $=id=>document.getElementById(id);
+const qmul=(a,b)=>[a[0]*b[0]-a[1]*b[1]-a[2]*b[2]-a[3]*b[3],a[0]*b[1]+a[1]*b[0]+a[2]*b[3]-a[3]*b[2],a[0]*b[2]-a[1]*b[3]+a[2]*b[0]+a[3]*b[1],a[0]*b[3]+a[1]*b[2]-a[2]*b[1]+a[3]*b[0]];
+const qmat=q=>{const[w,x,y,z]=q;return[[1-2*(y*y+z*z),2*(x*y-w*z),2*(x*z+w*y)],[2*(x*y+w*z),1-2*(x*x+z*z),2*(y*z-w*x)],[2*(x*z-w*y),2*(y*z+w*x),1-2*(x*x+y*y)]]};
+const mv=(m,v)=>m.map(r=>r[0]*v[0]+r[1]*v[1]+r[2]*v[2]);
+const cr=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const len=v=>Math.hypot(v[0],v[1],v[2]);
+const qn=q=>{const m=Math.hypot(...q);return q.map(c=>c/m)};
+
+/* ---- settings: calibration matrix (sensor frame -> model frame, z up) and L/R swap ---- */
+let Mcal=[[1,0,0],[0,1,0],[0,0,1]], flip=false;
+try{const s=JSON.parse(localStorage.getItem('padstream3d')||'{}');if(s.M)Mcal=s.M;flip=!!s.flip}catch(e){}
+const save=()=>{try{localStorage.setItem('padstream3d',JSON.stringify({M:Mcal,flip}))}catch(e){}};
+const sensor=v=>{v=mv(Mcal,v);return flip?[-v[0],-v[1],v[2]]:v}; // flip = 180° turn about vertical (a proper rotation)
+function rotTo(g){ // rotation taking unit g onto +z
+ const a=cr(g,[0,0,1]),s=len(a),c=g[2];
+ if(s<1e-6)return c>0?[[1,0,0],[0,1,0],[0,0,1]]:[[1,0,0],[0,-1,0],[0,0,-1]];
+ const K=[[0,-a[2],a[1]],[a[2],0,-a[0]],[-a[1],a[0],0]],f=(1-c)/(s*s),K2=K.map(r=>[0,1,2].map(j=>r[0]*K[0][j]+r[1]*K[1][j]+r[2]*K[2][j]));
+ return K.map((r,i)=>r.map((x,j)=>(i==j?1:0)+x+K2[i][j]*f));
+}
+
+/* ---- fusion + vibration ---- */
+let q=[1,0,0,0],lp=null,rawLp=null,vib=[0,0,0],vmag=0,peak=0,pk=0;
+const trail=[],TN=90;
+function fuse(acc,gyr,dt){
+ dt=Math.min(Math.max(dt,.001),.05);
+ let w=gyr.map(g=>g*TAU);const n=len(acc),R=qmat(q);
+ if(n>.7&&n<1.3){const e=cr(acc.map(x=>x/n),[R[2][0],R[2][1],R[2][2]]);w=w.map((x,i)=>x+2*e[i])}
+ const dq=qmul(q,[0,w[0],w[1],w[2]]);q=qn(q.map((c,i)=>c+.5*dq[i]*dt));
+ lp=lp?lp.map((l,i)=>l+.12*(acc[i]-l)):acc.slice();
+ const hp=acc.map((a,i)=>a-lp[i]);vib=mv(qmat(q),hp);
+ const m=len(hp);vmag+=(m-vmag)*(m>vmag?.35:.08);peak=Math.max(m,peak*.985);
+ trail.push(vib.slice());if(trail.length>TN)trail.shift();
+}
+let pkt=null; // latest packet (buttons, sticks)
+function ingest(p,live){
+ if(!p.imu||!p.imu.length)return; pkt=p;
+ const s=p.imu[0];
+ if(live){rawLp=rawLp?rawLp.map((l,i)=>l+.1*(s.acc[i]-l)):s.acc.slice()}
+ fuse(live?sensor(s.acc):s.acc,live?sensor(s.gyr):s.gyr,(s.dt||16666667)/1e9);
+}
+
+/* ---- built-in simulator (ground truth known, so tilt can be checked) ---- */
+let sq=[1,0,0,0],shakeUntil=0,simT=0,simAcc=0,simN=0;
+function simStep(dt){
+ simT+=dt;const t=simT,now=performance.now()/1000;
+ const g=[.16*Math.sin(.7*t),.12*Math.sin(.5*t+1),.08*Math.sin(.3*t+2)];
+ const dq=qmul(sq,[0,g[0]*TAU,g[1]*TAU,g[2]*TAU]);sq=qn(sq.map((c,i)=>c+.5*dq[i]*dt));
+ const R=qmat(sq),a=[R[2][0],R[2][1],R[2][2]],sh=now<shakeUntil||(t%7)>5.2,amp=sh?1.4:.012;
+ const ax=[Math.sin(.9*t),.6*Math.cos(1.3*t),.35],o=Math.sin(TAU*(13+2*Math.sin(t))*t),nz=()=>(Math.random()-.5)*(sh?.12:.008);
+ const ph=t*1.6;
+ ingest({buttons:(t%2<.3?1:0)|(t%3>2.6?2:0),lx:Math.cos(ph)*.8,ly:Math.sin(ph)*.8,rx:Math.cos(-ph*.7)*.8,ry:Math.sin(-ph*.7)*.8,
+  imu:[{dt:dt*1e9,acc:a.map((x,i)=>x+amp*ax[i]*o+nz()),gyr:g.map(x=>x+nz()*.3)}]},false);
+}
+
+/* ---- three.js scene (everything physical lives in a z-up group) ---- */
+const cv=$('c'),renderer=new THREE.WebGLRenderer({canvas:cv,antialias:true});
+renderer.shadowMap.enabled=true;renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+const scene=new THREE.Scene(),cam=new THREE.PerspectiveCamera(45,1,.1,100);cam.position.set(3.4,2.6,4.6);
+const ctl=new THREE.OrbitControls(cam,cv);ctl.target.set(.9,0,0);ctl.enableDamping=true;
+const world=new THREE.Group();world.rotation.x=-Math.PI/2;scene.add(world); // z-up -> three's y-up
+scene.add(new THREE.HemisphereLight(0xdfe8ff,0x3a3f48,.9));
+const sun=new THREE.DirectionalLight(0xffffff,1.1);sun.position.set(3,7,3);sun.castShadow=true;
+Object.assign(sun.shadow.camera,{left:-5,right:5,top:5,bottom:-5});sun.shadow.mapSize.set(1024,1024);scene.add(sun);
+const FZ=-1.2;
+const floor=new THREE.Mesh(new THREE.PlaneGeometry(14,10),new THREE.MeshStandardMaterial({color:0x8a94a3,roughness:.9}));
+floor.position.z=FZ;floor.receiveShadow=true;world.add(floor);
+const grid=new THREE.GridHelper(14,14,0x667085,0x667085);grid.rotation.x=Math.PI/2;grid.position.z=FZ+.002;grid.material.opacity=.25;grid.material.transparent=true;world.add(grid);
+
+const mat=(c,r=.5,m=.1)=>new THREE.MeshStandardMaterial({color:c,roughness:r,metalness:m});
+const rig=new THREE.Group(),pad=new THREE.Group();world.add(rig);rig.add(pad);
+const box=(w,h,d,c,x,y,z,r)=>{const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat(c,r));m.position.set(x,y,z);m.castShadow=true;pad.add(m);return m};
+const cyl=(r,h,c,x,y,z)=>{const m=new THREE.Mesh(new THREE.CylinderGeometry(r,r,h,24),mat(c,.6));m.rotation.x=Math.PI/2;m.position.set(x,y,z);m.castShadow=true;pad.add(m);return m};
+box(1.7,.95,.14,0x1c2027,0,0,0,.4);                                   // console body
+const scr=box(1.5,.8,.01,0x0a0d12,0,0,.075,.2);scr.material.emissive=new THREE.Color(0x14304f);
+box(.34,.95,.14,0x19c3e6,-1.02,0,0,.4);box(.34,.95,.14,0xff4d5e,1.02,0,0,.4); // Joy-Cons
+const stickL=cyl(.075,.05,0x111418,-1.02,.22,.1),stickR=cyl(.075,.05,0x111418,1.02,-.2,.1);
+const face=[[.11,0],[0,-.11],[0,.11],[-.11,0]].map(([dx,dy])=>cyl(.04,.03,0x3b424d,1.02+dx,.22+dy,.085)); // A B X Y
+const parts=[stickL,stickR,...face];parts.forEach(p=>p.userData.p0=p.position.clone());
+// gravity + vibration arrows, vibration cube with 3D trail
+const gArrow=new THREE.ArrowHelper(new THREE.Vector3(0,0,-1),new THREE.Vector3(),.9,0x5aa9ff,.15,.09),vArrow=new THREE.ArrowHelper(new THREE.Vector3(1,0,0),new THREE.Vector3(),.01,0xffb454,.16,.1);
+rig.add(gArrow,vArrow);
+const CUBE=new THREE.Vector3(3.3,0,0),H=1.2,RANGE=2;
+const cubeG=new THREE.Group();cubeG.position.copy(CUBE);world.add(cubeG);
+cubeG.add(new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(2*H,2*H,2*H)),new THREE.LineBasicMaterial({color:0x667085})));
+[[0xe64b4b,[1,0,0]],[0x3fb950,[0,1,0]],[0x4b8be6,[0,0,1]]].forEach(([c,d])=>cubeG.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(...d).multiplyScalar(-H),new THREE.Vector3(...d).multiplyScalar(H)]),new THREE.LineBasicMaterial({color:c}))));
+const tPos=new Float32Array(TN*3),tCol=new Float32Array(TN*3),tg=new THREE.BufferGeometry();
+tg.setAttribute('position',new THREE.BufferAttribute(tPos,3));tg.setAttribute('color',new THREE.BufferAttribute(tCol,3));
+const tline=new THREE.Line(tg,new THREE.LineBasicMaterial({vertexColors:true}));tline.frustumCulled=false;cubeG.add(tline);
+const head=new THREE.Mesh(new THREE.SphereGeometry(.07,16,12),new THREE.MeshBasicMaterial({color:0xffb454}));cubeG.add(head);
+
+/* ---- spring-mass shake: the controller body is a mass on a spring, driven by the measured vibration ---- */
+const pos=[0,0,0],vel=[0,0,0];
+function physics(dt){for(let i=0;i<3;i++){vel[i]+=(-70*pos[i]-5*vel[i]+90*vib[i])*dt;pos[i]=Math.max(-.6,Math.min(.6,pos[i]+vel[i]*dt))}}
+
+/* ---- sources and controls ---- */
+let live=false,es=null,liveSeen=0;
+function setSource(l){live=l;$('bLive').classList.toggle('on',l);$('bSim').classList.toggle('on',!l);
+ q=[1,0,0,0];lp=null;trail.length=0;pkt=null;
+ if(l&&!es){try{es=new EventSource('/stream');es.onmessage=e=>{if(!live)return;liveSeen=performance.now();try{ingest(JSON.parse(e.data),true)}catch(x){}}}catch(x){}}
+ $('st').textContent=l?'Waiting for the Switch… run pc/web3d.py <switch-ip> and keep padstream open.':'Simulation running.'}
+$('bSim').onclick=()=>setSource(false);$('bLive').onclick=()=>setSource(true);
+$('bShake').onclick=()=>{shakeUntil=performance.now()/1000+1.6};
+$('bReset').onclick=()=>{q=[1,0,0,0]};
+$('bFlip').onclick=()=>{flip=!flip;$('bFlip').classList.toggle('on',flip);save();q=[1,0,0,0];lp=null};
+$('bFlip').classList.toggle('on',flip);
+$('bCal').onclick=()=>{if(!live||!rawLp){$('st').textContent='Calibration needs live data: switch to Live and lay the controller flat.';return}
+ const n=len(rawLp);Mcal=rotTo(rawLp.map(x=>x/n));save();q=[1,0,0,0];lp=null;$('st').textContent='Calibrated: this pose is now level.'};
+
+/* ---- frame loop ---- */
+const bgOf=()=>new THREE.Color(getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
+let last=performance.now();
+function frame(now){
+ const dt=Math.min((now-last)/1000,.05);last=now;
+ if(!live){simAcc+=dt;while(simAcc>=1/60){simStep(1/60);simAcc-=1/60}}
+ else if(now-liveSeen<1500&&liveSeen)$('st').textContent='Live: receiving from the Switch.';
+ physics(dt);
+ pad.quaternion.set(q[1],q[2],q[3],q[0]);rig.position.set(pos[0],pos[1],pos[2]);
+ const R=qmat(q),vm=len(vib);
+ gArrow.setDirection(new THREE.Vector3(0,0,-1));
+ if(vm>.03){vArrow.visible=true;vArrow.setDirection(new THREE.Vector3(...vib).normalize());vArrow.setLength(Math.min(2.4,vm*1.6),.16,.1)}else vArrow.visible=false;
+ if(pkt){const k=.05;stickL.position.set(stickL.userData.p0.x+pkt.lx*k,stickL.userData.p0.y+pkt.ly*k,stickL.userData.p0.z);
+  stickR.position.set(stickR.userData.p0.x+pkt.rx*k,stickR.userData.p0.y+pkt.ry*k,stickR.userData.p0.z);
+  face.forEach((f,i)=>f.material.color.set(pkt.buttons&[1,2,4,8][i]?0x3fb950:0x3b424d))}
+ const s=H/RANGE;trail.forEach((v,i)=>{const t=i/TN;for(let j=0;j<3;j++)tPos[i*3+j]=Math.max(-H,Math.min(H,v[j]*s));
+  tCol[i*3]=.15+.85*t;tCol[i*3+1]=.1+.6*t;tCol[i*3+2]=.05+.2*t});
+ tg.setDrawRange(0,trail.length);tg.attributes.position.needsUpdate=tg.attributes.color.needsUpdate=true;
+ if(trail.length)head.position.set(tPos[(trail.length-1)*3],tPos[(trail.length-1)*3+1],tPos[(trail.length-1)*3+2]);
+ $('fill').style.width=Math.min(100,vmag/1.5*100)+'%';
+ $('num').textContent=`vibration ${vmag.toFixed(2)} G   peak ${peak.toFixed(2)} G`;
+ scene.background=bgOf();ctl.update();
+ const w=innerWidth,h=innerHeight;if(cv.width!==w*renderer.getPixelRatio()||cv.height!==h*renderer.getPixelRatio()){renderer.setSize(w,h,false);cam.aspect=w/h;cam.updateProjectionMatrix()}
+ renderer.render(scene,cam);requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script></body></html>
