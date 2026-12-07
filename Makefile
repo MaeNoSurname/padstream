@@ -13,9 +13,9 @@ SOURCES     := source
 DATA        := data
 INCLUDES    := include
 
-APP_TITLE   := padstream
+APP_TITLE   := padstream 3D
 APP_AUTHOR  := padstream contributors
-APP_VERSION := 1.0.0
+APP_VERSION := 2.0.0
 
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS   := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES)
@@ -24,7 +24,7 @@ CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS    := -lnx
+LIBS    := -lnx -lm
 LIBDIRS := $(PORTLIBS) $(LIBNX)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))

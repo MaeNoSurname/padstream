@@ -1,4 +1,23 @@
-# padstream
+# padstream 3D
+
+**Standalone Switch homebrew (no PC needed):** `source/main.c` + `source/core3d.h` render your controller's
+motion and vibration as a live 3D simulation on the Switch screen (software renderer, 1280x720).
+Build with `make`, copy `padstream.nro` to `sdmc:/switch/`, launch from the Homebrew Menu.
+
+| Button | Action |
+|---|---|
+| D-pad | orbit camera |
+| ZL / ZR | zoom out / in |
+| Y | calibrate: lay the controller flat, screen up, press Y (fixes "up"; saved to `sdmc:/config/padstream/cal.bin`) |
+| X | swap left/right (180° turn; saved) |
+| B | reset yaw |
+| A | shake (simulation mode) |
+| L | toggle simulation / live |
+| + | quit |
+
+The original PC streamer (UDP to `pc/`) is kept in `legacy/stream_main.c`; swap it in as `source/main.c` to use it.
+
+# padstream (original description)
 
 Nintendo Switch homebrew (`.nro`) that streams all controller data — buttons, both sticks,
 accelerometer, gyroscope and orientation angle — to a PC as JSON over UDP. A Python script receives it.

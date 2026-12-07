@@ -1,167 +1,113 @@
-// padstream: streams all controller data (buttons, sticks, accel, gyro, angle)
-// to a PC as JSON over UDP. The PC app connects to the Switch (sends a hello
-// packet to port 9000); the Switch then streams back to whoever said hello.
-// No config file needed. Press + to quit.
+// padstream 3D: standalone Switch homebrew. Shows your controller's motion and vibration as a live 3D
+// simulation on the Switch screen (software renderer, no PC needed).
+// DPAD orbit | ZL/ZR zoom | Y calibrate (lay flat, screen up) | X swap left/right | B reset yaw
+// A shake (simulation) | L toggle simulation/live | + quit
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
+#include <sys/stat.h>
 #include <switch.h>
-
-#define PORT          9000
-#define NUM_PADS      4
-#define HELLO         "PADSTREAM-HELLO"
-#define HELLO_TIMEOUT 5000000000ULL  // stop streaming 5 s after the last hello (ns)
+#include "core3d.h"
 
 enum { H_FULL, H_DUAL_L, H_DUAL_R, H_LEFT, H_RIGHT, H_HANDHELD, H_COUNT };
+#define CAL_FILE "sdmc:/config/padstream/cal.bin"
 
-typedef struct {
-    PadState pad;
-    HidSixAxisSensorHandle h[H_COUNT];
-    bool started[H_COUNT];
-} Slot;
+static App app;
 
-static Slot slots[NUM_PADS];
-static const HidNpadIdType IDS[NUM_PADS] = {
-    HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3, HidNpadIdType_No4
-};
-
-static void sensor_start(Slot *s, int idx) {
-    if (R_SUCCEEDED(hidStartSixAxisSensor(s->h[idx]))) s->started[idx] = true;
+static void cal_save(void) {
+    mkdir("sdmc:/config", 0777); mkdir("sdmc:/config/padstream", 0777);
+    FILE *f = fopen(CAL_FILE, "wb");
+    if (f) { fwrite(&app.cal, sizeof app.cal, 1, f); fwrite(&app.flip, sizeof app.flip, 1, f); fclose(f); }
 }
-
-static void init_slot(Slot *s, HidNpadIdType id) {
-    padInitialize(&s->pad, id);
-    hidGetSixAxisSensorHandles(&s->h[H_FULL],   1, id, HidNpadStyleTag_NpadFullKey);
-    hidGetSixAxisSensorHandles(&s->h[H_DUAL_L], 2, id, HidNpadStyleTag_NpadJoyDual); // fills H_DUAL_L + H_DUAL_R
-    hidGetSixAxisSensorHandles(&s->h[H_LEFT],   1, id, HidNpadStyleTag_NpadJoyLeft);
-    hidGetSixAxisSensorHandles(&s->h[H_RIGHT],  1, id, HidNpadStyleTag_NpadJoyRight);
-    for (int i = H_FULL; i <= H_RIGHT; i++) sensor_start(s, i);
-    if (id == HidNpadIdType_No1) { // handheld mode is reported through player 1
-        hidGetSixAxisSensorHandles(&s->h[H_HANDHELD], 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
-        sensor_start(s, H_HANDHELD);
-    }
-}
-
-// Appends one IMU sample as a JSON object. Returns chars written (0 if no data).
-static int append_imu(char *buf, size_t cap, int sensor_id, HidSixAxisSensorHandle h, bool comma) {
-    HidSixAxisSensorState st;
-    if (hidGetSixAxisSensorStates(h, &st, 1) < 1) return 0;
-    return snprintf(buf, cap,
-        "%s{\"s\":%d,\"n\":%llu,\"dt\":%llu,"
-        "\"acc\":[%.4f,%.4f,%.4f],\"gyr\":[%.4f,%.4f,%.4f],\"ang\":[%.4f,%.4f,%.4f]}",
-        comma ? "," : "", sensor_id,
-        (unsigned long long)st.sampling_number, (unsigned long long)st.delta_time,
-        st.acceleration.x, st.acceleration.y, st.acceleration.z,
-        st.angular_velocity.x, st.angular_velocity.y, st.angular_velocity.z,
-        st.angle.x, st.angle.y, st.angle.z);
-}
-
-static void get_own_ip(char *out, size_t cap) {
-    struct in_addr a;
-    a.s_addr = gethostid();
-    snprintf(out, cap, "%s", inet_ntoa(a));
+static void cal_load(void) {
+    FILE *f = fopen(CAL_FILE, "rb");
+    if (!f) return;
+    M3 m; int flip;
+    if (fread(&m, sizeof m, 1, f) == 1 && fread(&flip, sizeof flip, 1, f) == 1) { app.cal = m; app.flip = flip; }
+    fclose(f);
 }
 
 int main(void) {
-    consoleInit(NULL);
-    padConfigureInput(NUM_PADS, HidNpadStyleSet_NpadStandard);
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    PadState pad; padInitializeDefault(&pad);
 
-    socketInitializeDefault();
-    int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in me = {0};
-    me.sin_family = AF_INET;
-    me.sin_port = htons(PORT);
-    me.sin_addr.s_addr = htonl(INADDR_ANY);
-    bind(sock, (struct sockaddr *)&me, sizeof(me));
-    fcntl(sock, F_SETFL, fcntl(sock, F_GETFL, 0) | O_NONBLOCK);
+    HidSixAxisSensorHandle h[H_COUNT]; bool started[H_COUNT] = {0};
+    hidGetSixAxisSensorHandles(&h[H_FULL], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey);
+    hidGetSixAxisSensorHandles(&h[H_DUAL_L], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual);
+    hidGetSixAxisSensorHandles(&h[H_LEFT], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyLeft);
+    hidGetSixAxisSensorHandles(&h[H_RIGHT], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyRight);
+    hidGetSixAxisSensorHandles(&h[H_HANDHELD], 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
+    for (int i = 0; i < H_COUNT; i++) if (R_SUCCEEDED(hidStartSixAxisSensor(h[i]))) started[i] = true;
 
-    for (int i = 0; i < NUM_PADS; i++) init_slot(&slots[i], IDS[i]);
+    NWindow *win = nwindowGetDefault();
+    Framebuffer fb;
+    framebufferCreate(&fb, win, SW, SH, PIXEL_FORMAT_RGBA_8888, 2);
+    framebufferMakeLinear(&fb);
 
-    struct sockaddr_in dst = {0};
-    bool have_dst = false;
-    u64 last_hello = 0;
-    unsigned long long sent = 0;
-    unsigned frame = 0;
-    char my_ip[32];
-    get_own_ip(my_ip, sizeof(my_ip));
-    char buf[1400];
-    bool quit = false;
+    app_init(&app); cal_load();
+    bool live = true; int sel = -1; uint64_t last_sn = 0; double since_data = 0;
+    const float dt = 1.0f / 60.0f;
+    char status[64] = "";
 
-    while (appletMainLoop() && !quit) {
-        u64 now = armTicksToNs(armGetSystemTick());
-
-        // Listen for hello packets from the PC app.
-        for (;;) {
-            char rbuf[64];
-            struct sockaddr_in from;
-            socklen_t fl = sizeof(from);
-            ssize_t r = recvfrom(sock, rbuf, sizeof(rbuf) - 1, 0, (struct sockaddr *)&from, &fl);
-            if (r <= 0) break;
-            rbuf[r] = 0;
-            if (strncmp(rbuf, HELLO, strlen(HELLO)) == 0) {
-                dst = from; have_dst = true; last_hello = now;
-            }
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        u64 down = padGetButtonsDown(&pad), held = padGetButtons(&pad);
+        if (down & HidNpadButton_Plus) break;
+        if (down & HidNpadButton_L) { live = !live; app_reset_pose(&app); app.pos = app.vel = v3(0, 0, 0); since_data = 0; }
+        if (down & HidNpadButton_B) app_reset_pose(&app);
+        if (down & HidNpadButton_X) { app.flip = !app.flip; app_reset_pose(&app); cal_save(); }
+        if (down & HidNpadButton_A) app.shake = 1.6f;
+        if (down & HidNpadButton_Y) {
+            if (live && app.hasraw) {
+                float n = vlen(app.rawlp);
+                app.cal = rot_to_up(vmul(app.rawlp, 1 / n)); app_reset_pose(&app); cal_save();
+                snprintf(status, sizeof status, "CALIBRATED: THIS POSE IS NOW LEVEL");
+            } else snprintf(status, sizeof status, "CALIBRATION NEEDS LIVE MOTION DATA");
+            since_data = -3;   // keep the message up for a few seconds
         }
-        bool streaming = have_dst && (now - last_hello) < HELLO_TIMEOUT;
+        if (held & HidNpadButton_Left) app.yaw -= 0.03f;
+        if (held & HidNpadButton_Right) app.yaw += 0.03f;
+        if (held & HidNpadButton_Up) app.pitch = fminf(1.4f, app.pitch + 0.02f);
+        if (held & HidNpadButton_Down) app.pitch = fmaxf(-1.4f, app.pitch - 0.02f);
+        if (held & HidNpadButton_ZL) app.dist = fminf(22, app.dist * 1.02f);
+        if (held & HidNpadButton_ZR) app.dist = fmaxf(4, app.dist / 1.02f);
 
-        for (int i = 0; i < NUM_PADS; i++) {
-            Slot *s = &slots[i];
-            padUpdate(&s->pad);
-            if (padGetButtonsDown(&s->pad) & HidNpadButton_Plus) quit = true;
-            if (!streaming) continue;
-
-            u32 style = padGetStyleSet(&s->pad);
-            if (!style || !padIsConnected(&s->pad)) continue;
-
-            int sensors[2] = {-1, -1};
-            if      ((style & HidNpadStyleTag_NpadHandheld) && i == 0) sensors[0] = H_HANDHELD;
-            else if (style & HidNpadStyleTag_NpadJoyDual)  { sensors[0] = H_DUAL_L; sensors[1] = H_DUAL_R; }
-            else if (style & HidNpadStyleTag_NpadFullKey)   sensors[0] = H_FULL;
-            else if (style & HidNpadStyleTag_NpadJoyLeft)   sensors[0] = H_LEFT;
-            else if (style & HidNpadStyleTag_NpadJoyRight)  sensors[0] = H_RIGHT;
-
-            HidAnalogStickState l = padGetStickPos(&s->pad, 0);
-            HidAnalogStickState r = padGetStickPos(&s->pad, 1);
-
-            int n = snprintf(buf, sizeof(buf),
-                "{\"t\":%llu,\"pad\":%d,\"style\":%u,\"buttons\":%llu,"
-                "\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d,\"imu\":[",
-                (unsigned long long)(now / 1000000ULL),
-                i, (unsigned)style, (unsigned long long)padGetButtons(&s->pad),
-                (int)l.x, (int)l.y, (int)r.x, (int)r.y);
-
-            bool first = true;
-            for (int k = 0; k < 2; k++) {
-                if (sensors[k] < 0) continue;
-                int w = append_imu(buf + n, sizeof(buf) - n, sensors[k], s->h[sensors[k]], !first);
-                if (w > 0) { n += w; first = false; }
+        if (live) {
+            u32 style = padGetStyleSet(&pad);
+            int want = (style & HidNpadStyleTag_NpadHandheld) ? H_HANDHELD : (style & HidNpadStyleTag_NpadJoyDual) ? H_DUAL_L :
+                       (style & HidNpadStyleTag_NpadFullKey) ? H_FULL : (style & HidNpadStyleTag_NpadJoyLeft) ? H_LEFT :
+                       (style & HidNpadStyleTag_NpadJoyRight) ? H_RIGHT : -1;
+            if (want != sel) { sel = want; last_sn = 0; app.hasraw = 0; }
+            HidSixAxisSensorState st[8]; int n = 0;
+            if (sel >= 0 && started[sel]) n = (int)hidGetSixAxisSensorStates(h[sel], st, 8);
+            for (int i = n - 1; i >= 0; i--) {                 // oldest -> newest, keeps high-frequency vibration
+                if (st[i].sampling_number <= last_sn) continue;
+                V3 acc = v3(st[i].acceleration.x, st[i].acceleration.y, st[i].acceleration.z);
+                V3 gyr = v3(st[i].angular_velocity.x, st[i].angular_velocity.y, st[i].angular_velocity.z);
+                app.rawlp = app.hasraw ? vadd(app.rawlp, vmul(vsub(acc, app.rawlp), 0.1f)) : acc; app.hasraw = 1;
+                float sdt = st[i].delta_time ? (float)st[i].delta_time * 1e-9f : 0.005f;
+                fuse(&app, sensor_map(&app, acc), sensor_map(&app, gyr), sdt);
+                last_sn = st[i].sampling_number;
+                since_data = 0;
             }
-            n += snprintf(buf + n, sizeof(buf) - n, "]}");
-
-            sendto(sock, buf, n, 0, (struct sockaddr *)&dst, sizeof(dst));
-            sent++;
+            HidAnalogStickState l = padGetStickPos(&pad, 0), r = padGetStickPos(&pad, 1);
+            app.lx = l.x / 32767.0f; app.ly = l.y / 32767.0f; app.rx = r.x / 32767.0f; app.ry = r.y / 32767.0f;
+            app.btn = held;
+            if (n == 0) since_data += dt;
+            if (since_data > 2.0f) snprintf(status, sizeof status, "NO MOTION DATA - PRESS L FOR SIMULATION");
+            else if (since_data >= 0 && since_data < 2.0f && n > 0) status[0] = 0;
+        } else {
+            sim_step(&app, dt);
+            status[0] = 0;
         }
+        if (since_data < 0) since_data += dt;
+        app_frame(&app, dt);
 
-        if ((frame++ % 300) == 0) get_own_ip(my_ip, sizeof(my_ip));
-        printf("\x1b[1;1HpadStream\x1b[K\n\n");
-        printf("Switch IP: %s   (enter this in the PC app)\x1b[K\n", my_ip);
-        printf("UDP port:  %d\x1b[K\n\n", PORT);
-        if (streaming) printf("Status: streaming to %s   (%llu packets)\x1b[K\n", inet_ntoa(dst.sin_addr), sent);
-        else           printf("Status: waiting for the PC app to connect...\x1b[K\n");
-        printf("\nPress + to quit.\x1b[K\n");
-        consoleUpdate(NULL);
+        u32 stride; uint32_t *px = (uint32_t *)framebufferBegin(&fb, &stride);
+        scene_render(&app, px, (int)(stride / 4), live, status);
+        framebufferEnd(&fb);
     }
 
-    for (int i = 0; i < NUM_PADS; i++)
-        for (int k = 0; k < H_COUNT; k++)
-            if (slots[i].started[k]) hidStopSixAxisSensor(slots[i].h[k]);
-
-    close(sock);
-    socketExit();
-    consoleExit(NULL);
+    for (int i = 0; i < H_COUNT; i++) if (started[i]) hidStopSixAxisSensor(h[i]);
+    framebufferClose(&fb);
     return 0;
 }
